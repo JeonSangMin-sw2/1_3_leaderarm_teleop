@@ -9,12 +9,13 @@
 # 1. 100Hz high-speed control & teleop loop using 1-shot Bulk/Sync Read during normal operation.
 # 2. Fast fault isolation & auto-recovery synchronization upon communication failure.
 # 3. Decoupled 20Hz monitoring console rendering to eliminate stdout I/O jitter during teleoperation.
-# 4. Soft torque ramp-down (3.0s, 10 steps) with control cancel/disable before 12V power off.
+# 4. Soft torque ramp-down (4.0s, 20 steps) with control cancel/disable before 12V power off.
 # 5. Configurable safety function: Hardware faults follow USE_SOFT_STOP; Ctrl+C / normal exits use soft stop.
 # 6. Maximum torque clamping and clean hardware/port resource management.
 #
 # Usage example:
-#     python 35_leader_arm_teleop_with_monitor.py --address 192.168.30.1:50051 --model m --mode impedance
+#     python 35_leader_arm_teleop_with_monitor.py --address 192.168.30.1:50051 --model m --mode impedance --leader_arm ypr
+#     python 35_leader_arm_teleop_with_monitor.py --address 192.168.30.1:50051 --model m --leader_arm ypr --log   (saves logs/*.csv on shutdown)
 #
 # Copyright (c) 2025 Rainbow Robotics. All rights reserved.
 #
@@ -37,10 +38,13 @@ from dataclasses import dataclass
 import copy
 import queue
 import sys
+import xml.etree.ElementTree as ET
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-# URDF_PATH = os.path.join(SCRIPT_DIR, "models", "leader_arm", "model.urdf")
-URDF_PATH = os.path.join(SCRIPT_DIR, "/leader_arm", "model.urdf") # /../../models/leader_arm/model.urdf
+# basic: leader arm 1.2 (yaw-pitch-yaw wrist), ypr: leader arm 1.3 (yaw-pitch-roll wrist with passive links)
+URDF_PATHS = {"basic": os.path.join(SCRIPT_DIR, "leader_arm", "model_1_2.urdf"),
+              "ypr": os.path.join(SCRIPT_DIR, "leader_arm", "model_1_3.urdf")}
+DEFAULT_LEADER_ARM = "basic"
 LEADER_ARM_DEVICE_NAME = rby.upc.resolve_leader_arm_device_name()
 
 GRIPPER_DIRECTION = False
@@ -48,7 +52,8 @@ GRIPPER_DIRECTION = False
 # ============================================================
 # Global Configuration & User Customization Parameters
 # ============================================================
-DECAY_TIME = 3.0              # Soft torque ramp-down time in seconds
+DECAY_TIME = 4.0              # Soft torque ramp-down time in seconds (2026-12-16 user: 3.0 -> 4.0)
+DECAY_STEPS = 20              # Number of ramp-down steps (2026-12-16 user: 10 -> 20)
 MONITOR_HZ = 20.0             # Monitoring UI refresh rate (Hz)
 MAX_RETRY_COUNT_TOOL = 10     # Maximum retry count for tool communication
 MAX_RETRY_COUNT_JOINT = 10    # Maximum retry count for joint communication
@@ -290,7 +295,7 @@ class LeaderArm:
         self.initialized = False
         self.operating_mode_init = False
         self.state = self.State(self.DOF)
-        self.model_path = URDF_PATH
+        self.model_path = URDF_PATHS[DEFAULT_LEADER_ARM]
         self.is_running = False
         self.tool_error_counts = 0
         self.joint_error_counts = 0
@@ -317,16 +322,52 @@ class LeaderArm:
             except Exception as e:
                 logging.error(f"Failed to set torque constant: {e}")
 
+    def _load_passive_joints(self, active_joints):
+        """Reads the URDF <mimic> joints as q_passive = mimic_M @ q_active + mimic_offset. Empty if the URDF has none.
+
+        The SDK URDF loader ignores <mimic>, so every mimic joint becomes an extra joint of the model.
+        """
+        names, rows, offsets = [], [], []
+        for joint in ET.parse(self.model_path).getroot().findall("joint"):
+            name = joint.get("name")
+            if joint.get("in_model_type", joint.get("type")) == "fixed" or name in active_joints:
+                continue
+            mimic = joint.find("mimic")
+            if mimic is None or mimic.get("joint") not in active_joints:
+                # A movable joint outside this map would stay at 0 rad and silently bias the gravity term.
+                raise ValueError(f"Joint '{name}' is neither an active joint nor a <mimic> of one")
+            row = np.zeros(self.DOF)
+            row[active_joints.index(mimic.get("joint"))] = float(mimic.get("multiplier", 1.0))
+            names.append(name)
+            rows.append(row)
+            offsets.append(float(mimic.get("offset", 0.0)))
+        self.passive_joints = names
+        self.mimic_M = np.array(rows)
+        self.mimic_offset = np.array(offsets)
+
+    def _append_passive_q(self, q_active):
+        if not self.passive_joints:
+            return q_active
+        return np.concatenate([q_active, self.mimic_M @ q_active + self.mimic_offset])
+
+    def _to_active_torque(self, torque):
+        # Virtual work: torque on a passive joint is carried by the active joint it mimics.
+        if not self.passive_joints:
+            return torque
+        return torque[:self.DOF] + self.mimic_M.T @ torque[self.DOF:]
+
     def _init_dynamics(self):
         try:
             config = rby.dynamics.load_robot_from_urdf(self.model_path, "Base")
             self.robot = rby.dynamics.Robot(config)
+            active_joints = ["J0_Shoulder_Pitch_R", "J1_Shoulder_Roll_R", "J2_Shoulder_Yaw_R", "J3_Elbow_R", "J4_Wrist_Yaw1_R",
+                             "J5_Wrist_Pitch_R", "J6_Wrist_Yaw2_R", "J7_Shoulder_Pitch_L", "J8_Shoulder_Roll_L", "J9_Shoulder_Yaw_L",
+                             "J10_Elbow_L", "J11_Wrist_Yaw1_L", "J12_Wrist_Pitch_L", "J13_Wrist_Yaw2_L"]
+            self._load_passive_joints(active_joints)
             self.dyn_state = self.robot.make_state(
                 ["Base", "Link_0R", "Link_1R", "Link_2R", "Link_3R", "Link_4R", "Link_5R", "Link_6R", "Link_0L", "Link_1L",
                  "Link_2L", "Link_3L", "Link_4L", "Link_5L", "Link_6L"],
-                ["J0_Shoulder_Pitch_R", "J1_Shoulder_Roll_R", "J2_Shoulder_Yaw_R", "J3_Elbow_R", "J4_Wrist_Yaw1_R",
-                 "J5_Wrist_Pitch_R", "J6_Wrist_Yaw2_R", "J7_Shoulder_Pitch_L", "J8_Shoulder_Roll_L", "J9_Shoulder_Yaw_L",
-                 "J10_Elbow_L", "J11_Wrist_Yaw1_L", "J12_Wrist_Pitch_L", "J13_Wrist_Yaw2_L"]
+                active_joints + self.passive_joints
             )
             self.dyn_state.set_gravity([0, 0, 0, 0, 0, -9.81])
         except Exception as e:
@@ -557,10 +598,10 @@ class LeaderArm:
 
                 # 4. Compute Kinematics & Dynamics
                 try:
-                    self.dyn_state.set_q(self.state.q_joint)
+                    self.dyn_state.set_q(self._append_passive_q(self.state.q_joint))
                     self.robot.compute_forward_kinematics(self.dyn_state)
 
-                    self.state.gravity_term = self.robot.compute_gravity_term(self.dyn_state) * self.TORQUE_SCALING
+                    self.state.gravity_term = self._to_active_torque(self.robot.compute_gravity_term(self.dyn_state)) * self.TORQUE_SCALING
 
                     self.state.T_right = self.robot.compute_transformation(self.dyn_state, self.kBaseLinkId, self.kRightLinkId)
                     self.state.T_left = self.robot.compute_transformation(self.dyn_state, self.kBaseLinkId, self.kLeftLinkId)
@@ -697,6 +738,67 @@ class LeaderArm:
             self.initialized = False
 
 
+class StateLogger:
+    """Keeps one row per control cycle in memory and writes them to logs/*.csv after shutdown (--log).
+
+    joint_err > 0: the motor read failed in that cycle, so the joint values are the last good ones.
+    """
+    JOINT_FIELDS = ["q_rad", "qvel_rad_s", "current_A", "torque_Nm", "temp_C", "gravity_Nm", "cmd_torque_Nm",
+                    "mode", "target_rad"]
+    INT_FIELDS = ["button_R", "trigger_R", "button_L", "trigger_L", "joint_err", "tool_err"]
+
+    def __init__(self, extra_columns=()):
+        log_dir = os.path.join(SCRIPT_DIR, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.path = os.path.join(log_dir, f"leader_arm_state_{stamp}.csv")
+        # Opened before the arm starts so that an unwritable path stops the run instead of losing the data.
+        self._file = open(self.path, "x", encoding="utf-8")
+        self._extra_columns = list(extra_columns)
+        self._start = time.perf_counter()
+        self._rows = []
+
+    def record(self, state, cmd, extra=()):
+        """cmd is the ControlInput sent this cycle; extra holds one value per extra column."""
+        mode = cmd.target_operating_mode
+        locked = mode == rby.DynamixelBus.CurrentBasedPositionControlMode
+        self._rows.append(np.concatenate([
+            [time.perf_counter() - self._start],
+            state.q_joint,
+            state.qvel_joint,
+            state.current,
+            state.torque_joint,
+            state.temperatures,
+            state.gravity_term,
+            np.clip(cmd.target_torque, -LeaderArm.MAXIMUM_TORQUE, LeaderArm.MAXIMUM_TORQUE),
+            mode,
+            np.where(locked, cmd.target_position, np.nan),
+            [state.button_right.button, state.button_right.trigger,
+             state.button_left.button, state.button_left.trigger,
+             state.joint_error_counts, state.tool_error_counts],
+            extra,
+        ]))
+
+    def save(self, leader_arm, leader_arm_model):
+        joint_columns = [f"{name}_{i}" for name in self.JOINT_FIELDS for i in range(LeaderArm.DOF)]
+        columns = ["t_s"] + joint_columns + self.INT_FIELDS + self._extra_columns
+        int_columns = {c for c in joint_columns if c.startswith("mode_")} | set(self.INT_FIELDS)
+        fmt = ["%d" if c in int_columns else "%.6f" for c in columns]
+        with self._file:
+            self._file.write(f"# leader_arm={leader_arm_model}\n"
+                             f"# urdf={leader_arm.model_path}\n"
+                             f"# passive_joints={leader_arm.passive_joints}\n"
+                             f"# control_period_s={leader_arm.control_period}\n"
+                             f"# TORQUE_SCALING={LeaderArm.TORQUE_SCALING} (already applied to gravity_Nm)\n"
+                             f"# MAXIMUM_TORQUE_Nm={LeaderArm.MAXIMUM_TORQUE} (cmd_torque_Nm is clipped to this)\n"
+                             f"# mode: {rby.DynamixelBus.CurrentControlMode}=current (cmd_torque_Nm is the torque), "
+                             f"{rby.DynamixelBus.CurrentBasedPositionControlMode}=position lock "
+                             f"(cmd_torque_Nm is the torque limit, target_rad is the target; nan otherwise)\n"
+                             f"# torque_constant_Nm_per_A={leader_arm.torque_constant.tolist()} (torque_Nm = current_A * this)\n"
+                             f"# fault_count_total_id0_13_toolR_toolL={leader_arm.state.fault_ids_history.tolist()}\n")
+            self._file.write(",".join(columns) + "\n")
+            np.savetxt(self._file, np.array(self._rows).reshape(-1, len(columns)), fmt=fmt, delimiter=",")
+        print(f"State log saved: {self.path} ({len(self._rows)} rows)")
 
 
 # ============================================================
@@ -951,7 +1053,15 @@ def move_leader_arm_to_pose(
 # ============================================================
 # Main
 # ============================================================
-def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT_ALIGN_DURATION):
+def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT_ALIGN_DURATION,
+         leader_arm_model=DEFAULT_LEADER_ARM, log=False):
+    urdf_path = URDF_PATHS[leader_arm_model]
+    if not os.path.isfile(urdf_path):
+        logging.error(f"URDF for leader arm {leader_arm_model} not found: {urdf_path}")
+        sys.exit(1)
+    # Created before the robot moves so that an unwritable logs/ stops the run first.
+    state_logger = StateLogger(extra_columns=[f"robot_q_rad_{side}{i}" for side in ("R", "L") for i in range(7)]) if log else None
+
     # ===== 1. CONNECT ROBOT & POWER ON 12V / SERVOS (FIRST) =====
     print("\n[Step 1/5] Connecting to Follower Robot & Powering On 12V / Servos...")
     robot = rby.create_robot(address, model_name)
@@ -1047,6 +1157,8 @@ def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT
     leader_arm = LeaderArm(
         control_period=Settings.leader_arm_loop_period,
     )
+    leader_arm.SetModelPath(urdf_path)
+    print(f"Leader arm {leader_arm_model}: {urdf_path}")
     leader_arm.set_max_retries(max_tool_retries=MAX_RETRY_COUNT_TOOL, max_joint_retries=MAX_RETRY_COUNT_JOINT)
     active_ids = leader_arm.initialize(verbose=True)
 
@@ -1217,6 +1329,11 @@ def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT
             )
             ma_input.target_torque[7:14] = ma_torque_limit[7:14]
             ma_input.target_position[7:14] = left_q
+
+        if state_logger:
+            robot_arm_q = (np.full(14, np.nan) if robot_q is None
+                           else np.concatenate([robot_q[model.right_arm_idx], robot_q[model.left_arm_idx]]))
+            state_logger.record(state, ma_input, robot_arm_q)
 
         # 3. Build & Send Robot Command
         if robot_q is None:
@@ -1427,14 +1544,14 @@ def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT
             logging.warning(f"Error canceling robot command stream: {e}")
 
         if use_soft:
-            print(f"Action: Soft Torque Ramp-down over {DECAY_TIME:.2f}s (10 steps) -> Cancel/Disable Control -> Power Off 12V...")
-            # 2. Ramp down torque smoothly in 10 steps
+            print(f"Action: Soft Torque Ramp-down over {DECAY_TIME:.2f}s ({DECAY_STEPS} steps) -> Cancel/Disable Control -> Power Off 12V...")
+            # 2. Ramp down torque smoothly in DECAY_STEPS steps
             try:
                 initial_torque = np.copy(state.torque_joint)
                 if np.all(np.abs(initial_torque) < 1e-4):
                     initial_torque = np.copy(state.gravity_term)
 
-                steps = 10
+                steps = DECAY_STEPS
                 step_dt = DECAY_TIME / float(steps)
 
                 for step in range(1, steps + 1):
@@ -1557,6 +1674,9 @@ def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT
             shutdown_event.wait()
             monitor_thread.join(timeout=0.5)
 
+        if state_logger:
+            state_logger.save(leader_arm, leader_arm_model)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -1591,6 +1711,18 @@ if __name__ == "__main__":
         default=4.0,
         help="Duration (seconds) for leader arm posture alignment to ready pose (default: 4.0, 0 to skip)",
     )
+    parser.add_argument(
+        "--leader_arm",
+        type=str,
+        default=DEFAULT_LEADER_ARM,
+        choices=sorted(URDF_PATHS),
+        help=f"Leader arm type: basic (1.2) or ypr (1.3) (default: '{DEFAULT_LEADER_ARM}')",
+    )
+    parser.add_argument(
+        "--log",
+        action="store_true",
+        help="Save every control cycle, with the robot arm joint angles, to logs/*.csv on shutdown",
+    )
     args = parser.parse_args()
 
     main(
@@ -1600,4 +1732,6 @@ if __name__ == "__main__":
         servo=args.servo,
         control_mode=args.mode,
         align_duration=args.align_duration,
+        leader_arm_model=args.leader_arm,
+        log=args.log,
     )
