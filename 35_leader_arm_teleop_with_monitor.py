@@ -58,6 +58,9 @@ MONITOR_HZ = 20.0             # Monitoring UI refresh rate (Hz)
 MAX_RETRY_COUNT_TOOL = 10     # Maximum retry count for tool communication
 MAX_RETRY_COUNT_JOINT = 10    # Maximum retry count for joint communication
 USE_SOFT_STOP = True          # Hardware fault behavior: True (Soft ramp-down) / False (Instant power off)
+USE_COLLISION_CHECK = True    # True: block robot arm commands when the robot model's nearest links are < 2 cm apart
+                              # False: send them without the check (2026-12-21 user: the RB-Y1 1.4 model reported
+                              # a constant -0.085 m overlap and blocked every command)
 DEFAULT_ALIGN_DURATION = 4.0   # Duration (seconds) for leader arm posture alignment to ready pose
 
 
@@ -112,8 +115,7 @@ class LeaderArm:
             'button_left', 'T_right', 'T_left', 'temperatures',
             'fault_ids', 'joint_fault_ids', 'tool_fault_ids', 'current',
             'tool_error_counts', 'joint_error_counts',
-            'check_status_duration', 'fault_ids_history',
-            'cycle_start', 'read_ms', 'write_ms'
+            'check_status_duration', 'fault_ids_history'
         ]
 
         def __init__(self, dof=14):
@@ -136,11 +138,6 @@ class LeaderArm:
             self.tool_error_counts = 0
             self.joint_error_counts = 0
             self.check_status_duration = 0.0
-            # Loop timing: perf_counter() at the start of the bus cycle, its reads + dynamics (ms),
-            # and the write that ran just before it (ms, nan before the first write).
-            self.cycle_start = 0.0
-            self.read_ms = float("nan")
-            self.write_ms = float("nan")
 
         def copy(self):
             snapshot = copy.copy(self)
@@ -176,9 +173,6 @@ class LeaderArm:
             target.joint_error_counts = self.joint_error_counts
             target.check_status_duration = self.check_status_duration
             target.fault_ids_history[:] = self.fault_ids_history
-            target.cycle_start = self.cycle_start
-            target.read_ms = self.read_ms
-            target.write_ms = self.write_ms
 
             target.button_right = self.button_right
             target.button_left = self.button_left
@@ -308,10 +302,6 @@ class LeaderArm:
         self.is_running = False
         self.tool_error_counts = 0
         self.joint_error_counts = 0
-        # Buttons are read one tool per cycle, so failures are counted per tool (consecutive failed reads).
-        self._tool_fail_streak = {tid: 0 for tid in self.tool_ids}
-        self._tool_turn = -1
-        self._last_write_ms = float("nan")
         self.MAX_TOOL_RETRIES = 5
         self.MAX_JOINT_RETRIES = 5
         self.recovery_sync_flag = False
@@ -548,34 +538,31 @@ class LeaderArm:
 
     def _ev_task(self):
         """High-speed 100Hz data gathering, fault diagnosis & safety monitoring."""
-        cycle_start = time.perf_counter()
-        self.state.cycle_start = cycle_start
-        self.state.write_ms = self._last_write_ms
         try:
-            # 1. Read Tool Button Status: one tool per cycle, alternating, so each tool is read at half the loop rate.
-            #    Each bus round trip costs about 2 ms, and reading both tools every cycle pushed the cycle past 10 ms.
-            if self.active_tool_ids:
-                self._tool_turn = (self._tool_turn + 1) % len(self.active_tool_ids)
-                tid = self.active_tool_ids[self._tool_turn]
-                res = None
+            # 1. Read Tool Button Status
+            new_tool_faults = []
+            for tid in self.active_tool_ids:
                 try:
                     res = self.bus.read_button_status(tid)
-                except Exception as e:
-                    logging.debug(f"Exception reading tool {tid}: {e}")
-                if res:
-                    _, bstate = res
-                    if tid == self.RIGHT_TOOL_ID:
-                        self.state.button_right = bstate
+                    if res:
+                        _, bstate = res
+                        if tid == self.RIGHT_TOOL_ID:
+                            self.state.button_right = bstate
+                        else:
+                            self.state.button_left = bstate
                     else:
-                        self.state.button_left = bstate
-                    self._tool_fail_streak[tid] = 0
-                else:
-                    self._tool_fail_streak[tid] += 1
+                        new_tool_faults.append(tid)
+                        self.state.fault_ids_history[tid - 0x80 + self.DOF] += 1
+                except Exception as e:
+                    new_tool_faults.append(tid)
                     self.state.fault_ids_history[tid - 0x80 + self.DOF] += 1
+                    logging.debug(f"Exception reading tool {tid}: {e}")
 
-            # A tool stays faulted until its own next read succeeds; the worst tool's streak drives the safety check.
-            self.state.tool_fault_ids = sorted(t for t, n in self._tool_fail_streak.items() if n > 0)
-            self.tool_error_counts = max(self._tool_fail_streak.values())
+            self.state.tool_fault_ids = sorted(list(set(new_tool_faults)))
+            if not self.state.tool_fault_ids:
+                self.tool_error_counts = 0
+            else:
+                self.tool_error_counts += 1
 
             # 2. Read Motor States (Fast 1-Shot Bulk Read)
             ms_list = None
@@ -657,7 +644,6 @@ class LeaderArm:
             self.state.fault_ids = sorted(list(set(self.state.joint_fault_ids) | set(self.state.tool_fault_ids)))
             self.state.joint_error_counts = self.joint_error_counts
             self.state.tool_error_counts = self.tool_error_counts
-            self.state.read_ms = (time.perf_counter() - cycle_start) * 1e3
 
             # 5. Safety Trigger Check (Hardware Fault)
             if self.joint_error_counts > self.MAX_JOINT_RETRIES or self.tool_error_counts > self.MAX_TOOL_RETRIES:
@@ -723,7 +709,6 @@ class LeaderArm:
             logging.error(f"[LeaderArm] Error in _handle_control_input: {e}")
 
     def _write_task(self, changed_ids, changed_id_modes, id_torque, id_position):
-        write_start = time.perf_counter()
         try:
             if not self.is_running:
                 return
@@ -736,7 +721,6 @@ class LeaderArm:
                 self.bus.group_sync_write_send_torque(id_torque)
             if id_position:
                 self.bus.group_sync_write_send_position(id_position)
-            self._last_write_ms = (time.perf_counter() - write_start) * 1e3
         except Exception as e:
             logging.error(f"[LeaderArm] EXCEPTION IN WRITE TASK: {e}")
             if self.safety_function and not self._safety_triggered:
@@ -765,7 +749,6 @@ class StateLogger:
     JOINT_FIELDS = ["q_rad", "qvel_rad_s", "current_A", "torque_Nm", "temp_C", "gravity_Nm", "cmd_torque_Nm",
                     "mode", "target_rad"]
     INT_FIELDS = ["button_R", "trigger_R", "button_L", "trigger_L", "joint_err", "tool_err"]
-    TIMING_FIELDS = ["cycle_t_s", "read_ms", "write_ms"]
 
     def __init__(self, extra_columns=()):
         log_dir = os.path.join(SCRIPT_DIR, "logs")
@@ -796,13 +779,12 @@ class StateLogger:
             [state.button_right.button, state.button_right.trigger,
              state.button_left.button, state.button_left.trigger,
              state.joint_error_counts, state.tool_error_counts],
-            [state.cycle_start - self._start, state.read_ms, state.write_ms],
             extra,
         ]))
 
     def save(self, leader_arm, leader_arm_model):
         joint_columns = [f"{name}_{i}" for name in self.JOINT_FIELDS for i in range(LeaderArm.DOF)]
-        columns = ["t_s"] + joint_columns + self.INT_FIELDS + self.TIMING_FIELDS + self._extra_columns
+        columns = ["t_s"] + joint_columns + self.INT_FIELDS + self._extra_columns
         int_columns = {c for c in joint_columns if c.startswith("mode_")} | set(self.INT_FIELDS)
         fmt = ["%d" if c in int_columns else "%.6f" for c in columns]
         with self._file:
@@ -816,11 +798,7 @@ class StateLogger:
                              f"{rby.DynamixelBus.CurrentBasedPositionControlMode}=position lock "
                              f"(cmd_torque_Nm is the torque limit, target_rad is the target; nan otherwise)\n"
                              f"# torque_constant_Nm_per_A={leader_arm.torque_constant.tolist()} (torque_Nm = current_A * this)\n"
-                             f"# fault_count_total_id0_13_toolR_toolL={leader_arm.state.fault_ids_history.tolist()}\n"
-                             f"# timing: t_s = control callback time; cycle_t_s = start of the bus cycle it came from; "
-                             f"read_ms = bus reads + dynamics of that cycle; write_ms = the write just before it\n"
-                             f"# goal_position_read={leader_arm.goal_pos_flag}; buttons: one tool per cycle (alternating); "
-                             f"tool_err = consecutive failed reads of the worse tool\n")
+                             f"# fault_count_total_id0_13_toolR_toolL={leader_arm.state.fault_ids_history.tolist()}\n")
             self._file.write(",".join(columns) + "\n")
             np.savetxt(self._file, np.array(self._rows).reshape(-1, len(columns)), fmt=fmt, delimiter=",")
         print(f"State log saved: {self.path} ({len(self._rows)} rows)")
@@ -1179,11 +1157,8 @@ def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT
 
     # ===== 2. LEADER ARM SETUP & HEALTH CHECK (Now powered via 12V) =====
     print("\n[Step 2/5] Initializing Leader Arm & Checking Hardware Status...")
-    # Goal Position read-back is off: nothing here uses state.target_position, and the extra bus round trip
-    # (~2 ms) pushed the cycle past 10 ms (2026-12-18).
     leader_arm = LeaderArm(
         control_period=Settings.leader_arm_loop_period,
-        check_goal_position=False,
     )
     leader_arm.SetModelPath(urdf_path)
     print(f"Leader arm {leader_arm_model}: {urdf_path}")
@@ -1209,6 +1184,8 @@ def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT
     print(f"[Step 2/5] Leader Arm Hardware OK (All {leader_arm.DEVICE_COUNT} devices active).")
 
     # ===== 3. MOVE ROBOT TO READY POSE =====
+    if not USE_COLLISION_CHECK:
+        logging.warning("USE_COLLISION_CHECK is False: robot arm commands are sent without the collision check.")
     print("\n[Step 3/5] Moving Robot to Ready Pose...")
     move_j(robot, READY_POSE[model.model_name], 5)
     print("[Step 3/5] Robot ready pose reached.")
@@ -1369,13 +1346,15 @@ def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT
             left_minimum_time = 0.8
             return ma_input
 
-        q = robot_q.copy()
-        q[model.right_arm_idx] = right_q
-        q[model.left_arm_idx] = left_q
-        dyn_state.set_q(q)
-        dyn_model.compute_forward_kinematics(dyn_state)
-        nearest_collision = dyn_model.detect_collisions_or_nearest_links(dyn_state, 1)[0]
-        is_collision = nearest_collision.distance < 0.02
+        is_collision = False
+        if USE_COLLISION_CHECK:
+            q = robot_q.copy()
+            q[model.right_arm_idx] = right_q
+            q[model.left_arm_idx] = left_q
+            dyn_state.set_q(q)
+            dyn_model.compute_forward_kinematics(dyn_state)
+            nearest_collision = dyn_model.detect_collisions_or_nearest_links(dyn_state, 1)[0]
+            is_collision = nearest_collision.distance < 0.02
 
         if is_collision and (state.button_right.button or state.button_left.button):
             now = time.monotonic()
@@ -1501,6 +1480,7 @@ def main(address, model_name, power, servo, control_mode, align_duration=DEFAULT
                 line_teleop = (
                     f"TELEOP | R_btn: {local_snapshot.button_right.button} L_btn: {local_snapshot.button_left.button}"
                     f" | mode: {'position' if position_mode else 'impedance'}"
+                    f" | collision check: {'ON' if USE_COLLISION_CHECK else 'OFF'}"
                 )
                 line_fault = f"Fault IDs:    {local_snapshot.fault_ids}, (check time : {local_snapshot.check_status_duration * 1000.0:6.1f}ms)"
                 history_joints = local_snapshot.fault_ids_history[:14]
